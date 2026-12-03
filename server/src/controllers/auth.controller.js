@@ -42,7 +42,50 @@ const sendVerificationLink = (user) => {
   });
 };
 
+/**
+ * Mints the pair of tokens, stores the refresh token and sets both cookies.
+ *
+ * Shared by login and register, because registering now signs you straight
+ * in and the two must mint sessions identically — the bug waiting in two
+ * copies of this is one of them quietly setting a different cookie maxAge.
+ *
+ * Returns the user as the API should show it: no hash, no refresh token.
+ */
+const issueSession = async (res, user) => {
+  const accessToken = generateAccessToken(user._id);
+  const refresh = generateRefreshToken(user._id);
+
+  user.refreshToken = refresh;
+  await user.save();
+
+  res
+    .cookie('accessToken', accessToken, { ...cookieOptions, maxAge: 15 * 60 * 1000 })
+    .cookie('refreshToken', refresh, { ...cookieOptions, maxAge: 7 * 24 * 60 * 60 * 1000 });
+
+  const safe = user.toObject();
+  delete safe.passwordHash;
+  delete safe.refreshToken;
+  return safe;
+};
+
 // POST /auth/register
+//
+// Registering creates the account and signs the student in, with no
+// verification link in between.
+//
+// The link was removed because it did not arrive. Outbound SMTP is blocked
+// on the deployed host, the send is started and not awaited, and a failure
+// is only logged — so registration answered "check your inbox", nothing
+// ever came, and login then refused the account for being unverified. The
+// student was left with an address that could not be registered again and
+// no way in. A door that is locked by accident is worse than one that was
+// never locked.
+//
+// What that costs, stated plainly: the college-email rule is now a check on
+// the DOMAIN, not on who owns the address. Anyone who knows the format can
+// register as any pec.edu.in address. Restoring the link means putting back
+// the `isEmailVerified` gate in `login` below and the default on the model
+// — the verify-email endpoint itself was left working.
 const register = catchAsync(async (req, res) => {
   const { name, email, phone, password, dept, batch, hostel } = req.body;
   const collegeEmail = req.body.collegeEmail.trim().toLowerCase();
@@ -60,15 +103,14 @@ const register = catchAsync(async (req, res) => {
     dept,
     batch,
     hostel,
+    isEmailVerified: true,
   });
 
   emitAdminActivity('users');
 
-  sendVerificationLink(user);
+  const userSafe = await issueSession(res, user);
 
-  return res
-    .status(201)
-    .json(new ApiResponse(201, { userId: user._id }, 'Registered. Please verify your email.'));
+  return res.status(201).json(new ApiResponse(201, { user: userSafe }, 'Welcome to Campus Connect'));
 });
 
 // GET /auth/verify-email?token=...
@@ -95,9 +137,11 @@ const verifyEmail = catchAsync(async (req, res) => {
 
 // POST /auth/resend-verification
 //
-// Without this, a student whose link never arrived had nowhere to go:
-// registering again is a 409, and signing in is refused until they verify.
-// The account was simply stuck.
+// Inert in practice now, and kept rather than deleted on purpose. Accounts
+// are created verified, so `!user.isEmailVerified` is false for everyone
+// and no mail is ever sent — but the endpoint, the token and the
+// verify-email handler above are the whole mechanism, intact, for whenever
+// a working mail transport makes the link worth reinstating.
 //
 // Answers the same way whatever it finds, for the reason forgotPassword
 // does — otherwise this becomes a way to test whether an address is
@@ -258,32 +302,12 @@ const login = catchAsync(async (req, res) => {
   const isMatch = await bcrypt.compare(password, user.passwordHash);
   if (!isMatch) throw new ApiError(401, 'Invalid credentials');
 
-  // The one thing this product promises is that everybody on it holds a
-  // college address that was actually checked. Until this, nothing enforced
-  // that: the verify screen had a "sign in" button on it, and login never
-  // looked at the flag, so the link could be ignored entirely.
-  //
-  // Checked after the password on purpose. Before it, a wrong guess would
-  // still reveal whether an address is registered and unverified.
-  if (!user.isEmailVerified) {
-    throw new ApiError(403, 'Verify your college email before signing in').withCode(
-      'EMAIL_UNVERIFIED'
-    );
-  }
+  // No verification gate here any more — see the note on `register`. Every
+  // account is created verified, so the old check could only ever have
+  // locked out the accounts that registered while the link was still being
+  // sent and never arriving.
 
-  const accessToken = generateAccessToken(user._id);
-  const refreshToken = generateRefreshToken(user._id);
-
-  user.refreshToken = refreshToken;
-  await user.save();
-
-  res
-    .cookie('accessToken', accessToken, { ...cookieOptions, maxAge: 15 * 60 * 1000 })
-    .cookie('refreshToken', refreshToken, { ...cookieOptions, maxAge: 7 * 24 * 60 * 60 * 1000 });
-
-  const userSafe = user.toObject();
-  delete userSafe.passwordHash;
-  delete userSafe.refreshToken;
+  const userSafe = await issueSession(res, user);
 
   return res.status(200).json(new ApiResponse(200, { user: userSafe }, 'Logged in successfully'));
 });

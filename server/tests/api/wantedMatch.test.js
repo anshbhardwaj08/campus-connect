@@ -390,6 +390,45 @@ describe('posting a want over HTTP', () => {
     assert.equal(res.status, 200);
     assert.equal(res.body.data.posts.length, 1, 'nonsense narrows nothing');
   });
+
+  // The reason the allow-list is a comparison against two strings rather
+  // than a truthiness check: `?listingType[$ne]=zzz` does not arrive as a
+  // string at all, it arrives as `{ $ne: 'zzz' }`, and spread into the
+  // filter it would be a working query operator somebody else wrote.
+  test('a query operator smuggled in as the value is not part of the query', async () => {
+    await api.post('/lookingfor', { title: 'need a cycle' });
+    await api.post('/lookingfor', {
+      title: 'need a tent for the weekend',
+      listingType: 'rent',
+      rentPeriod: 'week',
+    });
+
+    for (const query of ['?listingType[$ne]=zzz', '?listingType[$exists]=false']) {
+      const res = await api.get(`/lookingfor${query}`);
+      assert.equal(res.status, 200, query);
+      assert.equal(res.body.data.posts.length, 2, `${query} narrowed nothing`);
+    }
+  });
+
+  test('the type and the category narrow together', async () => {
+    await api.post('/lookingfor', {
+      title: 'need a lab coat for one week',
+      category: 'clothing',
+      listingType: 'rent',
+      rentPeriod: 'week',
+    });
+    await api.post('/lookingfor', {
+      title: 'need a tent for one week',
+      category: 'other',
+      listingType: 'rent',
+      rentPeriod: 'week',
+    });
+    await api.post('/lookingfor', { title: 'need a lab coat to keep', category: 'clothing' });
+
+    const res = await api.get('/lookingfor?listingType=rent&category=clothing');
+    assert.equal(res.body.data.posts.length, 1);
+    assert.match(res.body.data.posts[0].title, /lab coat for one week/);
+  });
 });
 
 describe('what the student is told', () => {

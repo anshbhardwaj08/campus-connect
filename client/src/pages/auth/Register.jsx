@@ -14,6 +14,7 @@ import { toast } from 'sonner';
 
 import api from '../../services/api';
 import apiErrorMessage from '../../utils/apiError';
+import { useAuth } from '../../hooks/useAuth';
 import Input from '../../components/ui/Input';
 import Button from '../../components/ui/Button';
 import AuthLayout from '../../components/layout/AuthLayout';
@@ -53,6 +54,7 @@ const NARRATION = [
 
 export default function Register() {
   const navigate = useNavigate();
+  const { login } = useAuth();
   const [loading, setLoading] = useState(false);
 
   const {
@@ -64,7 +66,7 @@ export default function Register() {
   const onSubmit = async (data) => {
     setLoading(true);
     try {
-      await api.post('/auth/register', {
+      const res = await api.post('/auth/register', {
         name: data.name,
         email: data.collegeEmail,
         collegeEmail: data.collegeEmail,
@@ -74,10 +76,12 @@ export default function Register() {
         batch: data.batch,
         hostel: data.hostel,
       });
-      toast.success('File opened. Check your college inbox.');
-      // The address rides along so the verify screen can offer another link
-      // without asking for it again.
-      navigate('/verify-email', { state: { email: data.collegeEmail } });
+      // Registering signs you in, so this lands on the board rather than on
+      // a screen telling you to go and check an inbox nothing arrives in.
+      const { user } = res.data.data;
+      login(user, null);
+      toast.success(`File opened. Welcome, ${user.name.split(' ')[0]}.`);
+      navigate('/');
     } catch (err) {
       toast.error(apiErrorMessage(err, 'That did not go through. Try again.'));
     } finally {

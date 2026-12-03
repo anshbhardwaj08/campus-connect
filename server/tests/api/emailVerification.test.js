@@ -1,11 +1,25 @@
-// Email verification, and the fact that it is now compulsory.
+// Registering, and the verification link that is no longer in the way.
 //
-// It used to be decorative. Registering sent a link, the verify screen
-// offered a "sign in" button next to it, and login never looked at the flag
-// — so the whole check could be skipped by clicking past it, and the one
-// promise this product makes (everybody here holds a checked college
-// address) held for nobody. These tests pin the check shut, and pin open the
-// two doors a student needs once it is: a fresh link, and a clear reason.
+// The link was compulsory and it did not arrive. Outbound SMTP is blocked on
+// the deployed host, the send is started and never awaited, and a failure is
+// only written to the log — so registration said "check your inbox", nothing
+// came, and login then refused the account for being unverified. The address
+// could not be registered again either, so the student was stuck with no
+// route in and nothing on screen explaining why.
+//
+// Registering now creates the account and signs the student straight in.
+// What these tests pin:
+//
+//   - registering returns a working session, not an instruction to go and
+//     wait for mail
+//   - the accounts stranded by the old gate can get in
+//   - the two refusals that DO still matter, a wrong password and a
+//     suspension, are untouched
+//   - the verify-email machinery still works correctly, because it is kept
+//     for the day a real mail transport makes the link worth reinstating
+//
+// The cost of all this is recorded in `register`: the college-email rule is
+// now a check on the domain, not on who owns the address.
 
 require('../helpers/env');
 
@@ -34,159 +48,139 @@ const signIn = (user, password = PASSWORD) =>
 const linkToken = (userId, expiresIn = '1d') =>
   jwt.sign({ userId: String(userId) }, process.env.JWT_ACCESS_SECRET, { expiresIn });
 
-describe('an unverified account cannot sign in', () => {
+const registerBody = (collegeEmail, password = 'a-long-enough-password') => ({
+  name: 'Newcomer Student',
+  email: 'newcomer@example.com',
+  collegeEmail,
+  phone: '9876500001',
+  password,
+});
+
+describe('registering gets you in', () => {
   before(clearDb);
 
-  test('the right password is still refused until the address is verified', async () => {
-    const user = await makeUser({ isEmailVerified: false });
-    const res = await signIn(user);
-
-    assert.equal(res.status, 403);
-    assert.match(res.body.message, /verify/i);
-  });
-
-  test('it is refused without handing out a session', async () => {
-    const user = await makeUser({ isEmailVerified: false });
+  test('it answers with a session, not with an errand', async () => {
     const api = client();
+    const res = await api.post('/auth/register', registerBody('newcomer.test@pec.edu.in'));
 
-    await api.post('/auth/login', { collegeEmail: user.collegeEmail, password: PASSWORD });
-
-    assert.equal(api.cookies.size, 0, 'no cookie may be set on a refused sign-in');
+    assert.equal(res.status, 201);
+    assert.equal(res.body.data.user.collegeEmail, 'newcomer.test@pec.edu.in');
+    assert.ok(api.cookies.has('accessToken'), 'registering signs the student in');
+    assert.ok(api.cookies.has('refreshToken'));
+    assert.doesNotMatch(res.body.message, /verify|inbox|email/i);
   });
 
-  // The client has to tell this apart from a wrong password — one goes to
-  // the verify screen, the other puts a line under the field.
-  test('it is tagged, so the client can send them somewhere useful', async () => {
+  test('the session actually works on a protected route', async () => {
+    const api = client();
+    await api.post('/auth/register', registerBody('walks.straight.in@pec.edu.in'));
+
+    const me = await api.get('/users/me');
+    assert.equal(me.status, 200, 'the cookie from register is a real session');
+  });
+
+  test('the account is stored verified, so nothing is waiting on a link', async () => {
+    await client().post('/auth/register', registerBody('stored.verified@pec.edu.in'));
+
+    const stored = await User.findOne({ collegeEmail: 'stored.verified@pec.edu.in' });
+    assert.equal(stored.isEmailVerified, true);
+  });
+
+  test('signing out and back in works on the same password', async () => {
+    const collegeEmail = 'comes.back@pec.edu.in';
+    await client().post('/auth/register', registerBody(collegeEmail));
+
+    const again = await client().post('/auth/login', {
+      collegeEmail,
+      password: 'a-long-enough-password',
+    });
+    assert.equal(again.status, 200);
+  });
+
+  // Registering hands out a session, so the response body is a login
+  // response and has to be as careful as one.
+  test('the hash and the refresh token do not come back in the body', async () => {
+    const res = await client().post('/auth/register', registerBody('nothing.leaks@pec.edu.in'));
+
+    assert.equal(res.body.data.user.passwordHash, undefined);
+    assert.equal(res.body.data.user.refreshToken, undefined);
+  });
+
+  test('a taken address is still a 409', async () => {
+    await client().post('/auth/register', registerBody('only.once@pec.edu.in'));
+    const twice = await client().post('/auth/register', registerBody('only.once@pec.edu.in'));
+
+    assert.equal(twice.status, 409);
+  });
+});
+
+describe('the accounts the old gate stranded', () => {
+  before(clearDb);
+
+  // These exist in the live database: people who registered while the link
+  // was compulsory and never received one. Nothing migrates them, so login
+  // simply stopped asking.
+  test('an account that was never verified can sign in now', async () => {
     const user = await makeUser({ isEmailVerified: false });
-    const res = await signIn(user);
-
-    assert.equal(res.body.code, 'EMAIL_UNVERIFIED');
-  });
-
-  // Checked after the password, or the refusal itself would answer "is this
-  // address registered?" for anyone who asked.
-  test('a wrong password on an unverified account is an ordinary 401', async () => {
-    const user = await makeUser({ isEmailVerified: false });
-    const res = await signIn(user, 'not-the-password');
-
-    assert.equal(res.status, 401);
-    assert.equal(res.body.code, undefined);
-  });
-
-  test('a verified account signs in as before', async () => {
-    const user = await makeUser();
     const res = await signIn(user);
 
     assert.equal(res.status, 200);
     assert.equal(res.body.data.user.collegeEmail, user.collegeEmail);
   });
 
-  test('a suspended account is still told it is suspended, not unverified', async () => {
-    const user = await makeUser({ isEmailVerified: false, isBlocked: true });
+  test('no sign-in is answered with EMAIL_UNVERIFIED any more', async () => {
+    const user = await makeUser({ isEmailVerified: false });
     const res = await signIn(user);
 
+    assert.notEqual(res.body.code, 'EMAIL_UNVERIFIED');
+  });
+});
+
+describe('the refusals that still stand', () => {
+  before(clearDb);
+
+  test('a wrong password is still a 401, verified or not', async () => {
+    const unverified = await makeUser({ isEmailVerified: false });
+    const verified = await makeUser();
+
+    assert.equal((await signIn(unverified, 'not-the-password')).status, 401);
+    assert.equal((await signIn(verified, 'not-the-password')).status, 401);
+  });
+
+  test('a wrong password hands out no cookie', async () => {
+    const user = await makeUser();
+    const api = client();
+
+    await api.post('/auth/login', { collegeEmail: user.collegeEmail, password: 'wrong' });
+    assert.equal(api.cookies.size, 0);
+  });
+
+  test('a suspended account is still refused and still tagged', async () => {
+    const user = await makeUser({ isBlocked: true });
+    const res = await signIn(user);
+
+    assert.equal(res.status, 403);
     assert.equal(res.body.code, 'ACCOUNT_BLOCKED');
   });
 });
 
-describe('the whole loop, the way a student walks it', () => {
+// Kept whole. Nothing sends a link today, but the endpoint, the token and
+// the handler are the entire mechanism — if a working mail transport ever
+// makes verification worth reinstating, it should not have to be rebuilt
+// from memory, and it should not be reinstated broken.
+describe('the verify-email machinery, still correct', () => {
   before(clearDb);
 
-  test('register, get turned away, verify, get in', async () => {
-    const collegeEmail = 'newcomer.test@pec.edu.in';
-    const password = 'a-long-enough-password';
-
-    const registered = await client().post('/auth/register', {
-      name: 'Newcomer Student',
-      email: 'newcomer@example.com',
-      collegeEmail,
-      phone: '9876500001',
-      password,
-    });
-    assert.equal(registered.status, 201);
-
-    const tooEarly = await client().post('/auth/login', { collegeEmail, password });
-    assert.equal(tooEarly.status, 403, 'registering is not the same as verifying');
-
-    const verified = await client().get(
-      `/auth/verify-email?token=${linkToken(registered.body.data.userId)}`
-    );
-    assert.equal(verified.status, 200);
-
-    const now = await client().post('/auth/login', { collegeEmail, password });
-    assert.equal(now.status, 200);
-  });
-});
-
-describe('asking for the link again', () => {
-  before(clearDb);
-
-  test('an unverified account can ask for a fresh one', async () => {
+  test('a good link verifies the account', async () => {
     const user = await makeUser({ isEmailVerified: false });
-    const res = await client().post('/auth/resend-verification', {
-      collegeEmail: user.collegeEmail,
-    });
 
+    const res = await client().get(`/auth/verify-email?token=${linkToken(user._id)}`);
     assert.equal(res.status, 200);
+    assert.equal((await User.findById(user._id)).isEmailVerified, true);
   });
-
-  // Registering again is a 409, so without this the account was stuck for
-  // good: it could not sign in and could not be re-made.
-  test('the address is not freed up by asking', async () => {
-    const user = await makeUser({ isEmailVerified: false });
-    await client().post('/auth/resend-verification', { collegeEmail: user.collegeEmail });
-
-    const stored = await User.findById(user._id);
-    assert.equal(stored.isEmailVerified, false, 'asking for a link does not verify anything');
-  });
-
-  // Same answer either way, or this becomes a way to find out who is
-  // registered, one address at a time.
-  test('an unknown address gets the same answer as a real one', async () => {
-    const user = await makeUser({ isEmailVerified: false });
-
-    const real = await client().post('/auth/resend-verification', {
-      collegeEmail: user.collegeEmail,
-    });
-    const nobody = await client().post('/auth/resend-verification', {
-      collegeEmail: 'nobody.at.all@pec.edu.in',
-    });
-
-    assert.equal(real.status, nobody.status);
-    assert.equal(real.body.message, nobody.body.message);
-  });
-
-  test('an already-verified account gets that same answer too', async () => {
-    const user = await makeUser();
-    const res = await client().post('/auth/resend-verification', {
-      collegeEmail: user.collegeEmail,
-    });
-
-    assert.equal(res.status, 200);
-  });
-
-  test('the address is matched however it is typed', async () => {
-    const user = await makeUser({ isEmailVerified: false });
-    const res = await client().post('/auth/resend-verification', {
-      collegeEmail: `  ${user.collegeEmail.toUpperCase()}  `,
-    });
-
-    assert.equal(res.status, 200);
-  });
-
-  test('a request with no address is a 400', async () => {
-    assert.equal((await client().post('/auth/resend-verification', {})).status, 400);
-  });
-});
-
-describe('the link itself', () => {
-  before(clearDb);
 
   test('an expired link is refused and verifies nobody', async () => {
     const user = await makeUser({ isEmailVerified: false });
-    const res = await client().get(
-      `/auth/verify-email?token=${linkToken(user._id, '-1s')}`
-    );
+    const res = await client().get(`/auth/verify-email?token=${linkToken(user._id, '-1s')}`);
 
     assert.equal(res.status, 400);
     assert.equal((await User.findById(user._id)).isEmailVerified, false);
@@ -212,6 +206,49 @@ describe('the link itself', () => {
 
     assert.equal((await client().get(`/auth/verify-email?token=${token}`)).status, 200);
     assert.equal((await client().get(`/auth/verify-email?token=${token}`)).status, 200);
-    assert.equal((await User.findById(user._id)).isEmailVerified, true);
+  });
+});
+
+describe('resend-verification, now inert', () => {
+  before(clearDb);
+
+  // It cannot fire: every account is created verified, so the guard inside
+  // it is false for everyone. It stays reachable and stays quiet.
+  test('a registered account is answered without a link going anywhere', async () => {
+    const collegeEmail = 'asks.anyway@pec.edu.in';
+    await client().post('/auth/register', registerBody(collegeEmail));
+
+    const res = await client().post('/auth/resend-verification', { collegeEmail });
+    assert.equal(res.status, 200);
+    assert.equal((await User.findOne({ collegeEmail })).isEmailVerified, true);
+  });
+
+  // Same answer either way, or this becomes a way to find out who is
+  // registered, one address at a time.
+  test('an unknown address gets the same answer as a real one', async () => {
+    const user = await makeUser();
+
+    const real = await client().post('/auth/resend-verification', {
+      collegeEmail: user.collegeEmail,
+    });
+    const nobody = await client().post('/auth/resend-verification', {
+      collegeEmail: 'nobody.at.all@pec.edu.in',
+    });
+
+    assert.equal(real.status, nobody.status);
+    assert.equal(real.body.message, nobody.body.message);
+  });
+
+  test('the address is matched however it is typed', async () => {
+    const user = await makeUser();
+    const res = await client().post('/auth/resend-verification', {
+      collegeEmail: `  ${user.collegeEmail.toUpperCase()}  `,
+    });
+
+    assert.equal(res.status, 200);
+  });
+
+  test('a request with no address is a 400', async () => {
+    assert.equal((await client().post('/auth/resend-verification', {})).status, 400);
   });
 });

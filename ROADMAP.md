@@ -89,17 +89,33 @@ removing it invalidates that document.
 So this is back to what it originally said: take it off before a real
 launch, not before. `npm run seed:demo -- --for <email> --remove --commit`.
 
-### 2. Run the e2e suite · **S** · *blocked on disk space*
+### 2. The test suites need headroom on `C:` · **S** · *environment*
 
-`C:` is at zero bytes free, so the vite dev server cannot start and
-`client/tests/e2e` has not run since the wanted-board filter and the photo
-captioning went in. The server suite (373 tests) and the client build are
-both green; it is only the browser suite that is unrun.
+The e2e suite now runs: **94 of 96 pass**, and the wanted-board filter test
+that had never executed once passes 6/6. What is left is not a code problem.
 
-`client/tests/e2e/wanted-board.test.mjs` has a filter test in it that has
-never been executed once. Clear some space on `C:` — `npm cache clean
---force` alone frees about 4.9 GB — then
-`npm run test:e2e --prefix client`.
+`C:` has about **17 MB** free, and both suites fail in ways that look like
+bugs but are not:
+
+- `npm test` in `server` starts one `mongod` per test file in parallel, and
+  they abort with `Mongod internal error (fassert() failure)`. Whole files
+  are then cancelled by their parent, so the run reports ~208 of 375 passing
+  and three failures that never ran an assertion. Serially it is **375/375,
+  zero failures**: `node --test --test-concurrency=1 "tests/**/*.test.js"`.
+- the two `admin-layout` e2e failures are the admin vite server dying with
+  `Committing semi space failed. Allocation failed - JavaScript heap out of
+  memory`. That particular V8 message is the OS refusing a memory commit —
+  on Windows, the pagefile cannot grow with 17 MB free.
+
+So: free space on `C:` and both go green unchanged. `npm cache clean --force`
+frees about 4.9 GB; Disk Cleanup on *Previous Windows installation(s)* and
+*Delivery Optimization* is usually the bigger win on a disk this full.
+
+One real papercut found on the way: `server`'s `pretest` deletes the whole
+`.test-db` directory, including the `e2e-*` instance a running client suite
+is using, so `npm test` and `npm run test:e2e` cannot run at the same time —
+the second one dies with `EBUSY`. Scope that wipe to the server's own
+instances.
 
 ---
 

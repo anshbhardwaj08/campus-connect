@@ -41,17 +41,20 @@ describe('registration', () => {
     assert.equal(await User.countDocuments({ collegeEmail: 'someone@gmail.com' }), 0);
   });
 
-  test('creates the account without signing anyone in', async () => {
+  // Registering used to hand back an id and no session, because the address
+  // was unverified until a link was opened. That link never arrived on the
+  // deployed host, so registering now signs the student in — see the note on
+  // `register` and the fuller set in emailVerification.test.js.
+  test('creates the account and signs them in', async () => {
     const api = client();
     const res = await api.post('/auth/register', registration());
 
     assert.equal(res.status, 201);
-    // Registering must not hand out a session: the email is unverified, and
-    // the response carries an id and nothing else.
-    assert.equal(api.cookies.size, 0);
+    assert.ok(api.cookies.has('accessToken'), 'registering hands out a session');
 
     const created = await User.findOne({ collegeEmail: 'registered.test@pec.edu.in' });
-    assert.equal(res.body.data.userId, String(created._id));
+    assert.equal(res.body.data.user._id, String(created._id));
+    assert.equal(created.isEmailVerified, true);
   });
 
   test('refuses a second account on the same college email', async () => {

@@ -250,22 +250,34 @@ test('the board can be narrowed to the people who want to rent', async () => {
     await waitForText(tab, 'Table lamp to keep');
     await waitForText(tab, 'Table lamp for exam week');
 
+    // Waits for the SETTLED board: the one that should be there present and
+    // the one that should not absent, both at once.
+    //
+    // Neither half works alone. Waiting only for a card to vanish passes the
+    // instant react-query starts the next fetch and empties the list, so the
+    // assertion then reads a board that is merely still loading — which is
+    // indistinguishable from the filter having dropped everything. Waiting
+    // only for a card to appear passes immediately, because both cards are
+    // already on the unfiltered board.
+    const settled = (shown, hidden) =>
+      tab.waitForFunction(
+        (a, b) => {
+          const text = document.body.textContent;
+          return text.includes(a) && !text.includes(b);
+        },
+        { timeout: 20000 },
+        shown,
+        hidden
+      );
+
     await press(tab, 'To rent');
-    await tab.waitForFunction(
-      () => !document.body.textContent.includes('Table lamp to keep'),
-      { timeout: 20000 }
-    );
-    assert.match(await tab.evaluate(() => document.body.textContent), /Table lamp for exam week/);
+    await settled('Table lamp for exam week', 'Table lamp to keep');
 
     // And back the other way, which is where a post written before the
     // field existed would go missing if the query were a plain equality
     // check — the earlier tests leave several of those on the board.
     await press(tab, 'To buy');
-    await tab.waitForFunction(
-      () => !document.body.textContent.includes('Table lamp for exam week'),
-      { timeout: 20000 }
-    );
-    assert.match(await tab.evaluate(() => document.body.textContent), /Table lamp to keep/);
+    await settled('Table lamp to keep', 'Table lamp for exam week');
 
     // "Everything" clears both filters, which is what it already meant.
     await press(tab, 'Everything');

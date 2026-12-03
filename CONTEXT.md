@@ -2325,10 +2325,93 @@ day that stops being true.
   they know what they have. Captioning the board as well would help and
   costs one model call per listing; worth it once there are photographed
   wants to measure against.
-- **The e2e suite could not be run for this chunk.** `C:` filled to zero
-  bytes and the vite dev server cannot start. The server suite (373) and the
-  client build are green; `tests/e2e/wanted-board.test.mjs` gained a filter
-  test that has never been executed.
+
+## The suites, once the disk allowed them (2026-11-23)
+
+Both suites ran. **375/375 server, 94/96 e2e**, and everything still failing
+is the full `C:` drive rather than the code — see ROADMAP item 2 for the two
+signatures (`mongod` `fassert()` under parallel runs; the admin vite server
+losing a memory commit) and the fix, which is free space.
+
+The wanted-board filter test passed only after a fix to the **test**, and the
+failure is worth remembering because it reads as a product bug. It waited for
+a card to *disappear* after pressing a filter chip:
+
+```js
+await press(tab, 'To buy');
+await tab.waitForFunction(() => !document.body.textContent.includes(other));
+assert.match(await boardText(), /the one that should be left/);   // empty
+```
+
+That wait is satisfied the instant react-query starts the next fetch and
+empties the list, so the assertion then reads a board that is merely still
+loading — indistinguishable from the filter having dropped everything. The
+board was fine; the proof was mistimed.
+
+Waiting for the card to *appear* instead does not work either, because both
+cards are already on the unfiltered board, so the wait passes immediately.
+The condition has to be the settled board — the right card present and the
+wrong one absent, in one predicate:
+
+```js
+const settled = (shown, hidden) =>
+  tab.waitForFunction(
+    (a, b) => {
+      const text = document.body.textContent;
+      return text.includes(a) && !text.includes(b);
+    },
+    { timeout: 20000 }, shown, hidden
+  );
+```
+
+Any e2e assertion about a react-query list after a filter change needs that
+shape. Runtime of the file halved as a side effect, because the waits now
+resolve instead of burning their timeout.
+
+The board's server-side filter turned out to be covered already, in
+`tests/api/wantedMatch.test.js` — both tabs, the pre-field post and the
+unknown value. Two cases were genuinely missing and are now there:
+`?listingType[$ne]=zzz`, which arrives at express as an **object** and would
+be a working query operator if it were spread into the filter, and the type
+and category narrowing together. 375 tests.
+
+## Signing up no longer waits for mail (2026-12-03)
+
+Registration created the account, started a verification email it never
+awaited, and answered "check your inbox". Login then refused the account
+until the flag flipped. On the deployed host outbound SMTP is blocked, so
+the mail never arrived, and `sendVerifyEmail(...).catch(log)` meant the
+failure showed up nowhere a student or we would see it. Registering again
+was a 409 because the address was taken. The result was an account that
+could not be used, could not be remade, and gave no reason.
+
+**Registering now creates the account and signs the student in.** The user
+is written with `isEmailVerified: true`, no mail is sent, and `register`
+issues cookies through the same `issueSession` helper `login` uses — one
+helper rather than two copies, because the bug waiting in two copies is one
+of them setting a different cookie maxAge.
+
+The `!user.isEmailVerified` gate is gone from `login`, which also rescues
+the accounts already stranded in the live database. Nothing migrates them;
+login simply stopped asking.
+
+**What it costs, stated plainly:** the college-email rule is now a check on
+the DOMAIN, not on who owns the address. Anyone who knows the format can
+register as any `pec.edu.in` address. That was the product's one hard
+promise, and it is now a soft one.
+
+The verify-email endpoint, its token and `resend-verification` were all
+kept, working and tested. Nothing sends a link today — `resend` is inert
+because its `!isEmailVerified` guard is false for everyone — but the whole
+mechanism is intact for the day a working mail transport makes the link
+worth reinstating. Putting it back means restoring the gate in `login` and
+the model default; it should not have to be rebuilt from memory.
+
+`tests/api/emailVerification.test.js` was rewritten around the new flow (20
+tests): registering returns a real session that works on a protected route,
+the stranded accounts can sign in, the refusals that still matter (wrong
+password, suspension) are untouched, and the link machinery is still proved
+correct. `tests/e2e/signup.test.mjs` walks the new path.
 
 ## Next up
 
